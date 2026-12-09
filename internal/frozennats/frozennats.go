@@ -5,7 +5,9 @@ import (
 	"bufio"
 	"net"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // Server answers the NATS handshake and the client's pings until it is frozen.
@@ -17,6 +19,9 @@ type Server struct {
 	ln     net.Listener
 	frozen chan struct{}
 	done   chan struct{}
+
+	mu           sync.Mutex
+	stalledUntil time.Time
 }
 
 // Run starts a server on a free loopback port and stops it with the test.
@@ -55,6 +60,14 @@ func (s *Server) Freeze() {
 	close(s.frozen)
 }
 
+// Stall holds the server's next replies for d, PONGs included, and then sends
+// what queued, like a server, host or link that stalls and recovers.
+func (s *Server) Stall(d time.Duration) {
+	s.mu.Lock()
+	s.stalledUntil = time.Now().Add(d)
+	s.mu.Unlock()
+}
+
 func (s *Server) serve(conn net.Conn) {
 	defer func() { _ = conn.Close() }()
 
@@ -74,14 +87,24 @@ func (s *Server) serve(conn net.Conn) {
 	}
 }
 
-// write sends msg, or holds the connection without a word once the server is
-// frozen.
+// write sends msg, once a stall is over, or holds the connection without a
+// word once the server is frozen.
 func (s *Server) write(conn net.Conn, msg string) bool {
 	select {
 	case <-s.frozen:
 		<-s.done
 		return false
 	default:
+	}
+	s.mu.Lock()
+	wait := time.Until(s.stalledUntil)
+	s.mu.Unlock()
+	if wait > 0 {
+		select {
+		case <-time.After(wait):
+		case <-s.done:
+			return false
+		}
 	}
 	_, err := conn.Write([]byte(msg))
 	return err == nil
