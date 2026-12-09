@@ -81,6 +81,13 @@ func (s *Server) serve(conn net.Conn) {
 		if err != nil {
 			return
 		}
+		// Frozen means not reading either, not only once a reply is due.
+		select {
+		case <-s.frozen:
+			<-s.done
+			return
+		default:
+		}
 		if strings.HasPrefix(line, "PING") && !s.write(conn, "PONG\r\n") {
 			return
 		}

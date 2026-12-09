@@ -59,12 +59,14 @@ const (
 	// the link delays it the same way. On the live budget a PONG 4 s late
 	// closed them, and they went stale again every 10 to 60 s during a
 	// catch-up burst (RT-16540). This budget survives a PONG less than 20 s
-	// late, and a quiet connection still leaves a frozen server within 25 s.
-	// It does not cover a server that stops reading while the connection
-	// writes: once the socket buffers are full, stallTimeout closes it after
-	// 5 s, as it does on live, which is also how a busy connection leaves a
-	// frozen server. Votes and heartbeats ride the live connection, so
-	// elections keep the live budget.
+	// late, and a connection on a frozen server leaves it within 25 s, unless
+	// it writes enough to fill the socket buffers first, several MB: then
+	// stallTimeout closes it after 5 s, as it does on live. Until it leaves, a
+	// leader whose repl connection sits on such a server keeps its lease over
+	// live and commits nothing: up to 25 s, where the live budget gave 6 s.
+	// That is the price of not reconnecting every 10 to 60 s under load.
+	// Votes and heartbeats ride the live connection, so elections keep the
+	// live budget.
 	replPingInterval = 5 * time.Second
 	replMaxPingsOut  = 4
 
