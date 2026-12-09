@@ -39,10 +39,11 @@ const (
 	// attached to a frozen server for minutes: its status stays connected while
 	// nothing it publishes is delivered and nothing reaches its subscriptions.
 	// Members connect to a random server of the cluster. One whose liveness
-	// connection sits on such a server can neither ask for a vote nor be asked,
-	// and one whose bulk connection does cannot write to the cache: two healthy
-	// nodes lose their election, or their cache, to a third node's NATS server
-	// (RT-15911).
+	// connection sits on such a server can neither ask for a vote nor be asked:
+	// two healthy nodes lose their election to a third node's NATS server
+	// (RT-15911). The repl and bulk connections, which carry replication and
+	// the cache writes, leave such a server on a larger budget, see
+	// replPingInterval.
 	//
 	// The ping timer alone only covers a quiet connection. The client writes to
 	// the socket under the lock the timer needs, and once the buffers towards a
@@ -54,13 +55,16 @@ const (
 	// replPingInterval and replMaxPingsOut are the ping budget of the repl and
 	// bulk raft connections. The server's PONG queues behind everything it
 	// still has to deliver to the connection, and on these two that can be a
-	// megabyte of AppendEntries or snapshot data; a short host or network
-	// stall delays it the same way. On the live budget a PONG 4 s late closed
-	// them, and they went stale again every 10 to 60 s during a catch-up burst
-	// (RT-16540). This budget survives a PONG 20 s late, and a quiet
-	// connection still leaves a frozen server within 25 s; a busy one leaves
-	// it within stallTimeout. Votes and heartbeats ride the live connection,
-	// so elections keep the live budget.
+	// megabyte of AppendEntries or snapshot data; a short stall of the host or
+	// the link delays it the same way. On the live budget a PONG 4 s late
+	// closed them, and they went stale again every 10 to 60 s during a
+	// catch-up burst (RT-16540). This budget survives a PONG less than 20 s
+	// late, and a quiet connection still leaves a frozen server within 25 s.
+	// It does not cover a server that stops reading while the connection
+	// writes: once the socket buffers are full, stallTimeout closes it after
+	// 5 s, as it does on live, which is also how a busy connection leaves a
+	// frozen server. Votes and heartbeats ride the live connection, so
+	// elections keep the live budget.
 	replPingInterval = 5 * time.Second
 	replMaxPingsOut  = 4
 

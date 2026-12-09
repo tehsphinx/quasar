@@ -102,6 +102,9 @@ func (s *Server) write(conn net.Conn, msg string) bool {
 	if wait > 0 {
 		select {
 		case <-time.After(wait):
+		case <-s.frozen:
+			<-s.done
+			return false
 		case <-s.done:
 			return false
 		}
