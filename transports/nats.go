@@ -51,6 +51,19 @@ const (
 	LivePingInterval = 2 * time.Second
 	LiveMaxPingsOut  = 2
 
+	// replPingInterval and replMaxPingsOut are the ping budget of the repl and
+	// bulk raft connections. The server's PONG queues behind everything it
+	// still has to deliver to the connection, and on these two that can be a
+	// megabyte of AppendEntries or snapshot data; a short host or network
+	// stall delays it the same way. On the live budget a PONG 4 s late closed
+	// them, and they went stale again every 10 to 60 s during a catch-up burst
+	// (RT-16540). This budget survives a PONG 20 s late, and a quiet
+	// connection still leaves a frozen server within 25 s; a busy one leaves
+	// it within stallTimeout. Votes and heartbeats ride the live connection,
+	// so elections keep the live budget.
+	replPingInterval = 5 * time.Second
+	replMaxPingsOut  = 4
+
 	// stallTimeout is how long a write to a raft connection may block before the
 	// connection is closed, which makes the client reconnect to the next
 	// server. A server that has not taken a byte for this long is not serving
@@ -177,6 +190,10 @@ func (s *NATSTransport) dialRaftConn(conn *nats.Conn, role string) *nats.Conn {
 	opts.DiscoveredServersCB = nil
 	opts.LameDuckModeHandler = nil
 	_ = LeaveSilentServer(&opts)
+	if role != "live" {
+		opts.PingInterval = replPingInterval
+		opts.MaxPingsOut = replMaxPingsOut
+	}
 
 	nc, err := opts.Connect()
 	if err != nil {
@@ -189,7 +206,7 @@ func (s *NATSTransport) dialRaftConn(conn *nats.Conn, role string) *nats.Conn {
 }
 
 // LeaveSilentServer is a nats.Option that makes a connection give up on a NATS
-// server that stopped answering, the way the raft connections do: pings every
+// server that stopped answering, the way the live raft connection does: pings every
 // LivePingInterval, and a write that blocks for 5 s (stallTimeout) closes the socket.
 // It is exported for the connections of the embedding application, which are
 // exposed in the same way: everything they publish to a frozen server is lost

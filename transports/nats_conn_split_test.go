@@ -268,11 +268,13 @@ func TestNATSTransport_PipelineStaysOffTheLiveConn(t *testing.T) {
 }
 
 // TestNATSTransport_RaftConnsLeaveAFrozenServer freezes the NATS server under a
-// transport. Every raft connection has to notice within seconds: the quiet ones
-// by their pings, and the bulk connection, which carries the cache writes and is
-// kept publishing here, by the write that no longer goes through. The caller's
-// connection, on the client defaults, is the control: it is still attached,
-// which is what the raft connections used to be too (RT-15911).
+// transport. Every raft connection has to notice in bounded time: the quiet
+// ones by their pings, live within seconds and repl on its larger budget
+// (RT-16540), and the bulk connection, which carries the cache writes and is
+// kept publishing here, within seconds by the write that no longer goes
+// through. The caller's connection, on the client defaults, is the control: it
+// is still attached, which is what the raft connections used to be too
+// (RT-15911).
 func TestNATSTransport_RaftConnsLeaveAFrozenServer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -288,10 +290,18 @@ func TestNATSTransport_RaftConnsLeaveAFrozenServer(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewNATSTransport: %v", err)
 	}
+	// The quiet repl connection leaves after (replMaxPingsOut+1) ping
+	// intervals at most; the rest is scheduling slack. Checked one after the
+	// other, so in the order of their bounds.
 	raftConns := []struct {
-		name string
-		conn *nats.Conn
-	}{{"live", trans.connLive}, {"repl", trans.connRepl}, {"bulk", trans.connBulk}}
+		name   string
+		conn   *nats.Conn
+		within time.Duration
+	}{
+		{"live", trans.connLive, 12 * time.Second},
+		{"bulk", trans.connBulk, 12 * time.Second},
+		{"repl", trans.connRepl, (replMaxPingsOut+1)*replPingInterval + 5*time.Second},
+	}
 	for _, c := range raftConns {
 		if c.conn == conn {
 			t.Fatalf("the %s connection fell back to the caller's connection", c.name)
@@ -314,11 +324,10 @@ func TestNATSTransport_RaftConnsLeaveAFrozenServer(t *testing.T) {
 
 	srv.Freeze()
 	frozenAt := time.Now()
-	const within = 12 * time.Second
 	for _, c := range raftConns {
 		for c.conn.IsConnected() {
-			if time.Since(frozenAt) > within {
-				t.Fatalf("the %s connection is still attached to the frozen server after %s", c.name, within)
+			if time.Since(frozenAt) > c.within {
+				t.Fatalf("the %s connection is still attached to the frozen server after %s", c.name, c.within)
 			}
 			time.Sleep(50 * time.Millisecond)
 		}
@@ -327,6 +336,64 @@ func TestNATSTransport_RaftConnsLeaveAFrozenServer(t *testing.T) {
 
 	if !conn.IsConnected() {
 		t.Error("the caller's connection left too; it should be on its own settings")
+	}
+}
+
+// TestNATSTransport_ReplAndBulkSurviveADelayedPong stalls the server's replies
+// for 10 s, PONGs included, the way a catch-up burst or a short host stall
+// delays them (RT-16540). The repl and bulk connections have to stay attached
+// on their own ping budget. The live connection, on 2 s x 2, is the control:
+// it leaves, so the stall was long enough to drop a connection on that budget.
+func TestNATSTransport_ReplAndBulkSurviveADelayedPong(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	srv := frozennats.Run(t)
+	conn, err := nats.Connect(srv.URL())
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer conn.Close()
+
+	trans, err := NewNATSTransport(ctx, conn, "test-cache", "stall-server1")
+	if err != nil {
+		t.Fatalf("NewNATSTransport: %v", err)
+	}
+	held := []struct {
+		name string
+		conn *nats.Conn
+	}{{"repl", trans.connRepl}, {"bulk", trans.connBulk}}
+	for _, c := range held {
+		if c.conn == conn {
+			t.Fatalf("the %s connection fell back to the caller's connection", c.name)
+		}
+	}
+
+	const stall = 10 * time.Second
+	srv.Stall(stall)
+	stalledAt := time.Now()
+	liveLeft := false
+	// Past the end of the stall by a ping interval, so the queued PONGs have
+	// arrived and a connection that was about to give up would have.
+	for time.Since(stalledAt) < stall+replPingInterval {
+		for _, c := range held {
+			if !c.conn.IsConnected() {
+				t.Fatalf("the %s connection left the server %s into a %s stall",
+					c.name, time.Since(stalledAt).Round(100*time.Millisecond), stall)
+			}
+		}
+		if !trans.connLive.IsConnected() {
+			liveLeft = true
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	for _, c := range held {
+		if n := c.conn.Stats().Reconnects; n != 0 {
+			t.Errorf("the %s connection reconnected %d times", c.name, n)
+		}
+	}
+	if !liveLeft {
+		t.Error("the live connection stayed attached: the stall did not hold the PONGs")
 	}
 }
 
